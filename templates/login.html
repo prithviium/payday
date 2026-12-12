@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "_ui.html" import chip, land %}
+{% block title %}Sign in{% endblock %}
+
+{% block main %}
+{% call land("form") %}
+<h1>Sign in</h1>
+<p class="lede">No password needed. Use the email account you already have.</p>
+{% endcall %}
+
+<div class="sheet form">
+  {% if error %}<p class="error form-error" role="alert">{{ error }}</p>{% endif %}
+  {% if providers %}
+  <div class="providers">
+    {% for name, label in providers %}
+    <a class="cap line provider" href="{{ url_for('oauth_start', name=name) }}">Continue with {{ label }} {{ chip() }}</a>
+    {% endfor %}
+  </div>
+  <p class="or"><span>or get a code by email</span></p>
+  {% endif %}
+  <form method="post" action="{{ url_for('login') }}" novalidate>
+    {{ csrf_field() }}
+    <div class="field">
+      <label for="email">Email</label>
+      <input type="email" id="email" name="email" value="{{ email }}" autocomplete="email" required autofocus
+        {% if error %}aria-invalid="true" aria-describedby="login-error"{% endif %}>
+    </div>
+    <div class="actions">
+      <button class="cap">Email me a code {{ chip() }}</button>
+    </div>
+    <p class="hint">We send a 6-digit code to that address. It works with any email provider. New here? The same step creates your account, if this PayDay is open to you.</p>
+  </form>
+</div>
+{% endblock %}

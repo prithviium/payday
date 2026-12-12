@@ -1,0 +1,74 @@
+{% macro icon(name) -%}
+<svg viewBox="0 0 24 24" aria-hidden="true">
+{%- if name == "plus" %}<path d="M12 5v14M5 12h14"/>
+{%- elif name == "check" %}<path d="M5 12.5l4.5 4.5L19 7.5"/>
+{%- elif name == "back" %}<path d="M19 12H5M11 6l-6 6 6 6"/>
+{%- else %}<path d="M5 12h14M13 6l6 6-6 6"/>{% endif -%}
+</svg>
+{%- endmacro %}
+
+{% macro chip(name="arrow") %}<span class="chip">{{ icon(name) }}</span>{% endmacro %}
+
+{% macro when(days) -%}
+{% if days < -1 %}{{ -days }} days late{% elif days == -1 %}1 day late{% elif days == 0 %}Due today{% elif days == 1 %}Due tomorrow{% else %}In {{ days }} days{% endif %}
+{%- endmacro %}
+
+{% macro totals(sums) -%}
+{% for currency, minor in sums.items() %}<span class="n">{{ currency }} {{ minor|money }}</span>{% if not loop.last %} and {% endif %}{% endfor %}
+{%- endmacro %}
+
+{% set coasts = {
+  "list": "M0 0H840C930 80 1000 200 960 340 925 470 820 520 700 525 560 530 420 600 260 585 140 574 60 592 0 600Z",
+  "detail": "M0 0H780C900 70 1000 170 975 310 955 440 850 505 720 515 580 525 470 590 320 580 200 572 90 596 0 588Z",
+  "form": "M0 0H880C965 100 1000 240 940 370 890 480 790 500 680 520 540 545 430 520 300 560 180 596 70 574 0 600Z"
+} %}
+{#- The tide: the lower coast drifts in a slow swell. Every coast is the same twelve Bézier points after
+    "M0 0H…C"; they move in four groups (an anchor with its two handles, so the curve stays smooth),
+    from the right-hand bend to the bottom-left corner. Each group turns a small ellipse a quarter-turn
+    behind the one before, so a gentle wave runs along the edge. The top edge and its corner hold still.
+    reach = [x, y] in viewBox units per group; the loop is 24 steps of one sine, first step repeated last. -#}
+{% set tide_reach = [[0, 0], [7, 12], [15, 21], [15, 21], [0, 16]] %}
+{% set tide_sine = [0, 0.259, 0.5, 0.707, 0.866, 0.966, 1, 0.966, 0.866, 0.707, 0.5, 0.259,
+                    0, -0.259, -0.5, -0.707, -0.866, -0.966, -1, -0.966, -0.866, -0.707, -0.5, -0.259] %}
+{% macro tide_step(coast, k) -%}
+{%- set n = coasts[coast].replace("M", "").replace("H", " ").replace("C", " ").replace("Z", "").split() | map("int") | list -%}
+M{{ n[0] }} {{ n[1] }}H{{ n[2] }}C
+{%- for i in range(3, n | length, 2) -%}
+{%- set g = (i - 3) // 2 + 2 -%}{%- set g = g // 3 -%}
+{%- set j = (k - 6 * (g - 1)) % 24 -%}
+{%- set x = n[i] + tide_reach[g][0] * tide_sine[(j + 6) % 24] -%}
+{%- set y = n[i + 1] + tide_reach[g][1] * tide_sine[j] -%}
+{{ " " if i > 3 }}{{ "%g" | format(x | round(1)) }} {{ "%g" | format(y | round(1)) }}
+{%- endfor -%}
+Z
+{%- endmacro %}
+{% macro land(coast="list") %}
+<div class="headland">
+  <svg class="lobe" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true">
+    <path class="lobe-still" d="{{ coasts[coast] }}"/>
+    <path class="lobe-tide" d="{{ coasts[coast] }}"><animate attributeName="d" dur="13s" repeatCount="indefinite" values="{% for k in range(25) %}{{ tide_step(coast, k % 24) }}{{ ";" if not loop.last }}{% endfor %}"/></path>
+  </svg>
+  {{ caller() }}
+</div>
+{% endmacro %}
+
+{% macro invoice_table(rows, first, tab) %}
+<div class="sheet">
+<table>
+  <thead><tr><th class="col-due">{{ first }}</th><th class="col-who">Client</th><th>For</th><th class="num col-amt">Amount</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td class="due">
+      {%- if tab == "paid" %}{{ (r.paid_on or r.due_date)|d }}
+      {%- else %}{{ r.due_date|d }}{% if tab == "unpaid" %}<span class="when">{{ when(r.days) }}</span>{% endif %}{% endif -%}
+    </td>
+    <td class="who"><a href="{{ url_for('invoice', invoice_id=r.id) }}">{{ r.client_name }}</a></td>
+    <td class="for">{{ r.description }}</td>
+    <td class="num">{{ r.currency }} {{ r.amount|money }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endmacro %}
