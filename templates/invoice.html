@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% from "_ui.html" import chip, icon, when, land %}
+{% block title %}{{ inv.client_name }}{% endblock %}
+
+{% block main %}
+{% call land("detail") %}
+<a class="cap line lead back" href="{{ url_for('invoices', tab='unpaid' if inv.status == 'open' else inv.status) }}">{{ chip("back") }} Back to invoices</a>
+<h1>{{ inv.client_name }}</h1>
+<p class="lede"><span class="n">{{ inv.currency }} {{ inv.amount|money }}</span>
+  {% if inv.status == "open" %}due {{ inv.due_date|d }}.
+  {% elif inv.status == "paid" %}paid on {{ inv.paid_on|d }}.
+  {% else %}archived.{% endif %}</p>
+{% endcall %}
+
+<div class="sheet">
+<dl class="facts">
+  <dt>Status</dt>
+  <dd>
+    {%- if inv.status == "open" and inv.days < 0 %}<span class="tag coral">Overdue</span> {{ when(inv.days)|lower }}
+    {%- elif inv.status == "open" %}Open, {{ when(inv.days)|lower }}
+    {%- elif inv.status == "paid" %}Paid
+    {%- else %}Archived{% endif -%}
+  </dd>
+  <dt>Client email</dt><dd>{{ inv.client_email }}</dd>
+  <dt>Amount</dt><dd>{{ inv.currency }} {{ inv.amount|money }}</dd>
+  <dt>Due date</dt><dd>{{ inv.due_date|d }}</dd>
+  {% if inv.paid_on %}<dt>Paid on</dt><dd>{{ inv.paid_on|d }}</dd>{% endif %}
+  <dt>For</dt><dd>{{ inv.description or "No description" }}</dd>
+  <dt>Invoice file</dt>
+  <dd>
+    {%- if attached %}<a href="{{ url_for('invoice_file', invoice_id=inv.id) }}" target="_blank" rel="noopener">{{ attached.filename }}</a> ({{ attached.size|filesize }}), sent with every reminder
+    <form method="post" action="{{ url_for('remove_invoice_file', invoice_id=inv.id) }}" class="inline">{{ csrf_field() }}<button class="linklike">Remove</button></form>
+    {%- else %}None{% if inv.status == "open" %}. <a href="{{ url_for('invoice_form', invoice_id=inv.id) }}">Attach one</a>{% endif %}{% endif -%}
+  </dd>
+</dl>
+</div>
+
+<div class="sheet">
+<h2>Reminders</h2>
+{% if reminders %}
+<dl class="facts">
+  {% for r in reminders %}
+  <dt>{{ "Before due date" if r.type == "before_due" else "After due date" if r.type == "after_due" else "Manual" }}</dt>
+  <dd>
+    {%- if r.status == "sent" %}Sent {{ (r.sent_at or r.scheduled_for)|local }}
+    {%- elif r.status == "pending" and r.attempts %}Attempt {{ r.attempts }} failed, trying again at {{ r.scheduled_for|local }}
+    {%- elif r.status == "pending" and r.scheduled_for <= now_iso %}Due now, goes out at the next run
+    {%- elif r.status == "pending" %}Scheduled for {{ r.scheduled_for|local }}
+    {%- elif r.status == "cancelled" %}Cancelled, was scheduled for {{ r.scheduled_for|local }}
+    {%- elif r.last_error == in_flight %}<span class="tag coral">Unknown</span> PayDay stopped while sending this, so it may or may not have gone out. Check your Sent folder, then use Send reminder now if needed.
+    {%- else %}<span class="tag coral">Failed</span> after {{ r.attempts }} attempts. Check your email settings, then use Send reminder now.{% endif %}
+    {%- if r.last_error and r.last_error != in_flight %}<br><small>{{ "Note" if r.status == "cancelled" else "Error" }}: {{ r.last_error }}</small>{% endif %}</dd>
+  {% endfor %}
+</dl>
+{% else %}
+<p>No reminders scheduled for this invoice.</p>
+{% endif %}
+</div>
+
+{% if history %}
+<div class="sheet">
+<h2>Send history</h2>
+<dl class="facts">
+  {% for a in history %}
+  <dt>{{ a.attempted_at|local }}</dt>
+  <dd>{{ "Before due date" if a.type == "before_due" else "After due date" if a.type == "after_due" else "Manual" }}:
+    {%- if a.result == "sent" %} sent to {{ a.to_address }}
+    {%- else %} failed{% if a.to_address %} sending to {{ a.to_address }}{% endif %}<br><small>{{ a.error }}</small>{% endif %}</dd>
+  {% endfor %}
+</dl>
+</div>
+{% endif %}
+
+<div class="actions">
+  {% if inv.status == "open" %}
+  <form class="pay" method="post" action="{{ url_for('mark_paid', invoice_id=inv.id) }}">
+    {{ csrf_field() }}
+    <div class="paid-on">
+      <label for="paid_on">Date paid</label>
+      <input type="date" id="paid_on" name="paid_on" value="{{ today }}" required>
+    </div>
+    <button class="cap land">Mark as paid {{ chip("check") }}</button>
+  </form>
+  <form method="post" action="{{ url_for('remind', invoice_id=inv.id) }}">
+    {{ csrf_field() }}
+    <button class="cap">Send reminder now {{ chip() }}</button>
+  </form>
+  <a class="cap sky" href="{{ url_for('invoice_form', invoice_id=inv.id) }}">Edit {{ chip() }}</a>
+  {% endif %}
+  {% if inv.status != "open" %}
+  <form method="post" action="{{ url_for('reopen', invoice_id=inv.id) }}">
+    {{ csrf_field() }}
+    <button class="cap">Reopen invoice {{ chip("back") }}</button>
+  </form>
+  {% endif %}
+  {% if inv.status != "archived" %}
+  <form method="post" action="{{ url_for('archive', invoice_id=inv.id) }}">
+    {{ csrf_field() }}
+    <button class="cap lilac">Archive {{ chip() }}</button>
+  </form>
+  {% endif %}
+  <details class="danger">
+    <summary class="cap bare line">Delete</summary>
+    <form method="post" action="{{ url_for('delete', invoice_id=inv.id) }}">
+      {{ csrf_field() }}
+      <button class="cap coral">Delete this invoice {{ chip() }}</button>
+    </form>
+  </details>
+</div>
+{% endblock %}
