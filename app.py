@@ -20,7 +20,7 @@ import urllib.request
 from contextlib import closing
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
-from time import sleep
+from time import monotonic, sleep
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, available_timezones
@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo, available_timezones
 import psycopg
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, send_from_directory, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 from markupsafe import Markup
 
@@ -69,6 +70,12 @@ else:
     app.secret_key = _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
+# How many proxies in front of PayDay add to X-Forwarded-For, so the sign-in limit sees each visitor's own address.
+# Unset, the header is ignored, because on a directly reachable server anyone could forge it to dodge the limit.
+# Except on Vercel: there it is 1 by default, as Vercel overwrites the header itself. PAYDAY_PROXIES always wins.
+PROXIES = int(os.environ.get("PAYDAY_PROXIES") or (1 if os.environ.get("VERCEL") else 0))
+if PROXIES:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXIES, x_proto=0, x_host=0)
 # An invoice PDF or photo, capped at 5 MB: a bigger blob fills Neon's small free storage and, after base64
 # expansion (about +37%), sits close to Brevo's message limit. Vercel refuses requests over 4.5 MB before the
 # app sees them, so there the limit stays smaller and leaves room for the rest of the form.
@@ -182,8 +189,8 @@ def init_db():
             db.commit()
         else:
             cols = [r[1] for r in db.execute("PRAGMA table_info(login_codes)")]
-            if cols and "id" not in cols:
-                db.execute("DROP TABLE login_codes")  # short-lived codes; recreated below with an id column
+            if cols and ("id" not in cols or "ip_hash" not in cols):
+                db.execute("DROP TABLE IF EXISTS login_codes")  # short-lived codes; recreated below with the new columns
             with open(os.path.join(app.root_path, "schema.sql")) as f:
                 db.executescript(f.read())
     finally:
@@ -323,26 +330,6 @@ OPEN_SIGNUP_CODES_PER_HOUR = 60  # all emails together; keeps one stranger from 
 # One connection asking for codes for many known addresses could burn the daily email quota in minutes, so the
 # sign-in form also counts attempts per IP address. The per-email limit alone only slows a single mailbox down.
 LOGIN_IP_PER_HOUR = 10
-_ip_attempts = {}  # ip -> [timestamps of attempts in this process]; no schema change, per worker
-
-
-def ip_attempts_last_hour(ip, at=None):
-    """Codes asked for from this connection in the last hour. Stale entries everywhere are dropped as we go,
-    so a flood of addresses cannot grow the counter without bound."""
-    at = at or now()
-    cut = (datetime.fromisoformat(at) - timedelta(hours=1)).isoformat(timespec="seconds")
-    for key, stamps in list(_ip_attempts.items()):
-        fresh = [s for s in stamps if s > cut]
-        if fresh:
-            _ip_attempts[key] = fresh
-        else:
-            del _ip_attempts[key]
-    return _ip_attempts.get(ip, [])
-
-
-def note_ip_attempt(ip, at=None):
-    at = at or now()
-    _ip_attempts[ip] = ip_attempts_last_hour(ip, at) + [at]
 
 
 def signup_emails():
@@ -436,6 +423,56 @@ def find_or_create_user(db, email, name=""):
         return None
     db.commit()
     return user_id
+
+
+# --- desktop app: no sign-in for the local owner -------------------------------
+# desktop.py sets PAYDAY_LOCAL_LOGIN=1 before importing this file. On a server it is never set, so /local-login is
+# not even a route there. The menu bar app mints a one-use token for each "Open PayDay" click; whoever holds the
+# token for 60 seconds becomes the single owner. Nothing else about sign-in changes.
+LOCAL_LOGIN_TTL = 60
+OWNER_EMAIL = "owner@payday.local"  # a placeholder; the owner can change it later
+_local_tokens, _local_lock = {}, threading.Lock()
+
+
+def new_local_token():
+    token = secrets.token_urlsafe(32)
+    with _local_lock:
+        now_ = monotonic()
+        for t in [t for t, until in _local_tokens.items() if until < now_]:
+            del _local_tokens[t]
+        _local_tokens[token] = now_ + LOCAL_LOGIN_TTL
+    return token
+
+
+def ensure_local_owner(db):
+    """The single owner's id, made if the database has no account yet. desktop.py calls this before it starts serving,
+    so nobody else reaching the port can create the first account (and be mistaken for the owner)."""
+    row = db.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()
+    if row:
+        return row["id"]
+    owner = db.execute("INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?) RETURNING id",
+                       (OWNER_EMAIL, secrets.token_hex(32), "", now())).fetchone()[0]
+    db.commit()
+    return owner
+
+
+def take_local_token(token):
+    """True once for a token that is still fresh; it is used up either way."""
+    with _local_lock:
+        found = next((t for t in _local_tokens if secrets.compare_digest(t.encode(), token.encode())), None)
+        until = _local_tokens.pop(found, 0) if found else 0
+    return monotonic() <= until
+
+
+if os.environ.get("PAYDAY_LOCAL_LOGIN") == "1":
+    PUBLIC.add("local_login")
+
+    @app.get("/local-login")
+    def local_login():
+        if not take_local_token(request.args.get("token", "")):
+            abort(403)
+        sign_in(ensure_local_owner(get_db()))
+        return redirect(url_for("dashboard"))
 
 
 @app.route("/signup")
@@ -581,8 +618,10 @@ def login():
         email = request.form.get("email", "").strip().lower()
         db = get_db()
         hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
-        ip = request.remote_addr or "unknown"
-        if len(ip_attempts_last_hour(ip)) >= LOGIN_IP_PER_HOUR:
+        # Keyed hash, so the database never holds an address. "ip" is no email, so it cannot collide with a code's hash.
+        ip_hash = code_hash("ip", request.remote_addr or "unknown")
+        if db.execute("SELECT COUNT(*) FROM login_codes WHERE ip_hash=? AND created_at > ?",
+                      (ip_hash, hour_ago)).fetchone()[0] >= LOGIN_IP_PER_HOUR:
             # Always on, whatever PAYDAY_SIGNUP_OPEN says: the limit is on the connection, not on one mailbox.
             error = (f"Too many sign-in codes asked for from this connection: {LOGIN_IP_PER_HOUR} an hour is the "
                      "limit. Wait an hour, then try again.")
@@ -595,14 +634,13 @@ def login():
                                           (hour_ago,)).fetchone()[0] >= OPEN_SIGNUP_CODES_PER_HOUR:
             error = "PayDay is very busy right now. Try again in a few minutes."
         else:
-            note_ip_attempt(ip)
             db.execute("DELETE FROM login_codes WHERE created_at <= ?", (hour_ago,))  # keeps the table small
             # A request is recorded for every email, so the limit and the next page look the same whether or not
             # the email has an account. Only a person allowed in actually gets a code.
             code = f"{secrets.randbelow(10**6):06d}" if may_sign_in(db, email) else None
             expires = (datetime.now(timezone.utc) + CODE_TTL).isoformat(timespec="seconds")
-            db.execute("INSERT INTO login_codes (email, code_hash, created_at, expires_at) VALUES (?,?,?,?)",
-                       (email, code and code_hash(email, code), now(), expires))
+            db.execute("INSERT INTO login_codes (email, code_hash, created_at, expires_at, ip_hash) VALUES (?,?,?,?,?)",
+                       (email, code and code_hash(email, code), now(), expires, ip_hash))
             db.commit()
             if code and not dev_codes():
                 try:
@@ -1258,6 +1296,10 @@ def remind(invoice_id):
     inv = get_invoice(invoice_id)
     if inv["status"] != "open":
         abort(400)
+    if app.config.get("SENDING_OFF"):
+        # Refused before anything is stored: a queued manual reminder would go out once sending is turned on.
+        flash("This version of PayDay does not send email yet.")
+        return redirect(url_for("invoice", invoice_id=invoice_id))
     db, t = get_db(), now()
     hour_ago = (datetime.now(timezone.utc) - MANUAL_GAP).isoformat(timespec="seconds")
     if POSTGRES:
