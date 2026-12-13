@@ -14,6 +14,7 @@ if os.environ.get("TEST_DATABASE_URL"):
     os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
     os.environ.setdefault("SECRET_KEY", "tests-only-not-a-secret")
 os.environ["PAYDAY_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
+os.environ["PAYDAY_LOCAL_LOGIN"] = "1"  # the desktop app sets this; the route is tested below, and its absence in a subprocess
 import app as payday  # noqa: E402
 
 def sqlite_only(fn):
@@ -1032,16 +1033,25 @@ def test_every_reminder_tells_the_client_how_to_opt_out():
 
 def ask_code(c, email):
     """Ask for a sign-in code; returns (response, [(email, code) actually emailed])."""
-    payday._ip_attempts.clear()  # the per-IP limit gets its own check; these are about one mailbox
+    forget_connections()  # the per-IP limit gets its own check; these are about one mailbox
     return _ask(c, email)
 
 
-def _ask(c, email, ip=None):
+def forget_connections():
+    db = payday.connect()
+    db.execute("UPDATE login_codes SET ip_hash=NULL")
+    db.commit()
+    db.close()
+
+
+def _ask(c, email, ip=None, forwarded=None):
     """POST /login with send_code stubbed out, so no check can send a real email. ip pretends another connection."""
     sent, saved = [], payday.send_code
     payday.send_code = lambda to, code: sent.append((to, code))
     try:
         env = {"environ_overrides": {"REMOTE_ADDR": ip}} if ip else {}
+        if forwarded:
+            env["headers"] = {"X-Forwarded-For": forwarded}
         return c.post("/login", data={"email": email, "_csrf": "t"}, **env), sent
     finally:
         payday.send_code = saved
@@ -1112,7 +1122,7 @@ def test_no_code_is_sent_to_strangers_but_the_page_looks_the_same():
 
 
 def test_sign_in_codes_are_capped_per_connection_as_well_as_per_email():
-    payday._ip_attempts.clear()
+    forget_connections()
     try:
         for i in range(payday.LOGIN_IP_PER_HOUR):  # known address or not, one connection only gets so many
             r, sent = _ask(anon(), f"ip{i}@example.com")
@@ -1124,14 +1134,77 @@ def test_sign_in_codes_are_capped_per_connection_as_well_as_per_email():
         assert r.status_code == 302 and sent == []
         # The per-email limit still stands next to it: 5 codes for one mailbox, from a connection under its own cap.
         client("ipmail@example.com")
-        payday._ip_attempts.clear()
+        forget_connections()
         for _ in range(payday.CODE_REQUESTS_PER_HOUR):
             r, sent = _ask(anon(), "ipmail@example.com")
             assert len(sent) == 1
         r, sent = _ask(anon(), "ipmail@example.com")
         assert r.status_code == 400 and sent == [] and "this email" in r.get_data(as_text=True)
     finally:
-        payday._ip_attempts.clear()
+        forget_connections()
+
+
+def _fill_limit(prefix, **how):
+    for i in range(payday.LOGIN_IP_PER_HOUR):
+        assert _ask(anon(), f"{prefix}{i}@example.com", **how)[0].status_code == 302, i
+
+
+def test_forged_forwarded_header_is_ignored_without_a_proxy_setting():
+    forget_connections()
+    _fill_limit("forge")
+    assert _ask(anon(), "forge-more@example.com", forwarded="198.51.100.9")[0].status_code == 400
+    forget_connections()
+
+
+def test_behind_one_trusted_proxy_each_visitor_has_their_own_limit():
+    saved = payday.app.wsgi_app
+    payday.app.wsgi_app = payday.ProxyFix(saved, x_for=1, x_proto=0, x_host=0)
+    try:
+        forget_connections()
+        _fill_limit("proxy", forwarded="198.51.100.1")
+        assert _ask(anon(), "proxy-more@example.com", forwarded="198.51.100.1")[0].status_code == 400
+        assert _ask(anon(), "proxy-other@example.com", forwarded="198.51.100.2")[0].status_code == 302
+        # The proxy appends the real address last, so anything the visitor wrote before it is not believed.
+        assert _ask(anon(), "proxy-fake@example.com", forwarded="203.0.113.9, 198.51.100.1")[0].status_code == 400
+    finally:
+        payday.app.wsgi_app = saved
+        forget_connections()
+
+
+def test_proxy_setting_is_read_at_start():
+    import subprocess
+    import sys
+    env = {**os.environ, "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "proxy.db")}
+    env.pop("PAYDAY_PROXIES", None)
+    env.pop("VERCEL", None)
+    code = "import app; w = app.app.wsgi_app; print(isinstance(w, app.ProxyFix) and (w.x_for, w.x_proto, w.x_host))"
+    for extra, want in (({}, "False"), ({"PAYDAY_PROXIES": "0"}, "False"), ({"PAYDAY_PROXIES": "2"}, "(2, 0, 0)"),
+                        ({"VERCEL": "1"}, "(1, 0, 0)"), ({"VERCEL": "1", "PAYDAY_PROXIES": "0"}, "False")):
+        r = subprocess.run([sys.executable, "-c", code], env={**env, **extra},
+                           capture_output=True, text=True, timeout=60, cwd=os.path.dirname(os.path.abspath(__file__)))
+        assert r.stdout.strip() == want, (extra, r.stdout, r.stderr)
+
+
+def test_connection_count_lives_in_the_database_without_the_address():
+    forget_connections()
+    _fill_limit("kept", ip="203.0.113.50")
+    kept = rows("SELECT ip_hash FROM login_codes WHERE email LIKE 'kept%'")
+    assert len(kept) == payday.LOGIN_IP_PER_HOUR and all(len(r[0]) == 64 and "203.0.113" not in r[0] for r in kept)
+    assert _ask(anon(), "kept-more@example.com", ip="203.0.113.50")[0].status_code == 400
+    forget_connections()  # emptying the column is all it takes: nothing is remembered in the process
+    assert _ask(anon(), "kept-again@example.com", ip="203.0.113.50")[0].status_code == 302
+    forget_connections()
+
+
+def test_login_codes_table_without_the_address_column_is_upgraded():
+    db = payday.connect()
+    db.execute("ALTER TABLE login_codes DROP COLUMN ip_hash")
+    db.commit()
+    db.close()
+    payday.init_db()
+    assert _ask(anon(), "upgraded@example.com")[0].status_code == 302
+    assert len(rows("SELECT ip_hash FROM login_codes WHERE email='upgraded@example.com'")[0][0]) == 64
+    forget_connections()
 
 
 def test_five_code_requests_an_hour_per_email_known_or_not():
@@ -1517,7 +1590,7 @@ def test_server_settings_template_covers_every_setting_the_app_reads():
     template = open(os.path.join(here, "deploy", ".env.example")).read()
     listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
     not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
-                       "SMTP_SECURITY", "DATABASE_URL", "VERCEL", "CRON_SECRET"}  # the last two are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
+                       "SMTP_SECURITY", "DATABASE_URL", "PAYDAY_PROXIES", "VERCEL", "CRON_SECRET", "PAYDAY_LOCAL_LOGIN"}  # PAYDAY_LOCAL_LOGIN is the desktop app only and must never be set on a server; VERCEL and CRON_SECRET are Vercel only; the rest are set by the image or compose, dev-only, rarely changed, or free-cloud only
     assert used - not_for_servers - listed == set(), used - not_for_servers - listed
     gitignore = open(os.path.join(here, ".gitignore")).read()
     assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed
@@ -1674,6 +1747,132 @@ def test_first_visitor_cannot_claim_a_public_instance():
         os.environ.pop("PAYDAY_BASE_URL", None)
         payday.app.config["DB"] = saved
     assert payday.public_deployment() is False  # a laptop still lets the first person in
+
+
+# --- Desktop app: no sign-in for the local owner ---
+
+def test_local_login_is_not_a_route_unless_enabled():
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "PAYDAY_LOCAL_LOGIN"}
+    env["PAYDAY_DB"] = os.path.join(tempfile.mkdtemp(), "server.db")
+    code = ("import app; c = app.app.test_client(); "
+            "print(c.get('/local-login?token=x').status_code, [r.rule for r in app.app.url_map.iter_rules() if 'local' in r.rule])")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.strip().endswith("404 []"), (r.stdout, r.stderr)
+
+
+def test_local_login_token_signs_in_once():
+    c = payday.app.test_client()
+    token = payday.new_local_token()
+    r = c.get(f"/local-login?token={token}")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/dashboard")
+    assert c.get("/dashboard").status_code == 200  # signed in
+    assert payday.app.test_client().get(f"/local-login?token={token}").status_code == 403  # used up
+
+
+def test_local_login_refuses_wrong_and_expired_tokens():
+    c = payday.app.test_client()
+    for bad in ("", "nope", payday.new_local_token() + "x"):
+        assert c.get(f"/local-login?token={bad}").status_code == 403
+    assert c.get("/local-login").status_code == 403
+    token = payday.new_local_token()
+    saved = payday.monotonic
+    payday.monotonic = lambda: saved() + payday.LOCAL_LOGIN_TTL + 1
+    try:
+        assert c.get(f"/local-login?token={token}").status_code == 403
+    finally:
+        payday.monotonic = saved
+    assert c.get("/dashboard").status_code == 302  # still signed out
+
+
+def test_local_login_creates_the_owner_only_once():
+    import subprocess
+    import sys
+    env = {**{k: v for k, v in os.environ.items() if k != "DATABASE_URL"},  # in the postgres job it would share users
+           "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "first-launch.db"),  # an empty database
+           "PAYDAY_SIGNUP_EMAILS": "someone@example.com"}  # a stray shell setting must not break the owner
+    code = ("import app\n"
+            "db = app.connect(); app.ensure_local_owner(db)\n"
+            "for _ in range(2):\n"
+            "    print(app.app.test_client().get(f'/local-login?token={app.new_local_token()}').status_code)\n"
+            "print([r['email'] for r in db.execute('SELECT email FROM users')])\n"
+            "del app.os.environ['PAYDAY_SIGNUP_EMAILS']; print(app.may_sign_in(db, 'stranger@example.com'))")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.splitlines() == ["302", "302", "['owner@payday.local']", "False"], (r.stdout, r.stderr)
+
+
+def test_desktop_launcher_leaves_the_sender_off():
+    import subprocess
+    import sys
+    home = tempfile.mkdtemp()
+    env = {**os.environ, "HOME": home, "PAYDAY_SCHEDULER": "1"}  # even if a shell had it on
+    code = ("import desktop, os, sys; desktop.setup(); "
+            "print(os.environ.get('PAYDAY_SCHEDULER'), file=sys.__stdout__)")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.strip() == "None", (r.stdout, r.stderr)
+
+
+def test_dashboard_explains_late_reminders_on_the_desktop():
+    c = client("late@example.com")
+    post(c, "/invoices/new", **{**GOOD, "due_date": "2099-06-10"})
+    inv = rows("SELECT MAX(id) FROM invoices")[0][0]
+    db = payday.connect()
+    db.execute("UPDATE reminders SET scheduled_for='2000-01-01T00:00:00+00:00' WHERE invoice_id=?", (inv,))
+    db.commit()
+    db.close()
+    assert "reminder sender may have stopped" in c.get("/dashboard").get_data(as_text=True)
+    payday.app.config["SENDING_OFF"] = True
+    try:
+        page = c.get("/dashboard").get_data(as_text=True)
+    finally:
+        del payday.app.config["SENDING_OFF"]
+    assert "does not send email yet" in page and "may have stopped" not in page
+
+
+def test_nothing_can_be_queued_while_sending_is_off():
+    c = client("off@example.com")
+    post(c, "/invoices/new", **{**GOOD, "due_date": "2099-06-10"})
+    inv = rows("SELECT MAX(id) FROM invoices")[0][0]
+    pages = lambda: [c.get(u).get_data(as_text=True) for u in (f"/invoices/{inv}", "/settings")]
+    before = len(rows("SELECT 1 FROM reminders WHERE invoice_id=?", inv))
+    on = pages()
+    assert "Send reminder now" in on[0] and all("Test mode" in p and "does not send email" not in p for p in on)
+    db = payday.connect()
+    db.execute("UPDATE reminders SET scheduled_for='2000-01-01T00:00:00+00:00' WHERE invoice_id=?", (inv,))
+    db.commit()
+    db.close()
+    payday.app.config["SENDING_OFF"] = True
+    try:
+        assert post(c, f"/invoices/{inv}/remind").status_code == 302
+        assert "does not send email yet" in c.get(f"/invoices/{inv}").get_data(as_text=True)
+        off = pages()
+    finally:
+        del payday.app.config["SENDING_OFF"]
+    assert len(rows("SELECT 1 FROM reminders WHERE invoice_id=?", inv)) == before  # nothing stored
+    assert "Send reminder now" not in off[0] and "next run" not in off[0]
+    assert all("does not send email yet" in p and "Test mode" not in p for p in off)
+
+
+def test_desktop_has_no_sign_out_or_emailed_codes():
+    c = client("desk@example.com")
+    assert ">Sign out<" in c.get("/dashboard").get_data(as_text=True)
+    assert "Email me a code" in payday.app.test_client().get("/login").get_data(as_text=True)
+    web_only = ("Sign out everywhere else", "Install PayDay as an app")
+    assert all(t in c.get("/settings").get_data(as_text=True) for t in web_only)
+    payday.app.config["DESKTOP"] = True
+    try:
+        home = c.get("/dashboard").get_data(as_text=True)
+        login = payday.app.test_client().get("/login").get_data(as_text=True)
+        settings = c.get("/settings").get_data(as_text=True)
+    finally:
+        del payday.app.config["DESKTOP"]
+    assert ">Sign out<" not in home
+    assert not any(t in settings for t in web_only) and "Save settings" in settings
+    assert "then Open PayDay" in login and "Email me a code" not in login and "No password needed" not in login
 
 
 if __name__ == "__main__":
