@@ -26,6 +26,7 @@ Notes on sending:
 - A reminder is sent only if it is pending, its time has come and the invoice is still open. Each one is claimed before sending, so overlapping runs cannot send it twice.
 - Every send attempt, successful or not, is logged with its time, the address it went to, and any error. The invoice page lists them under "Send history", newest first. History starts from the moment this was added; earlier sends have no entries.
 - A failed send is tried again an hour later, up to 3 attempts in all. After the third failure the reminder is marked `failed`, with the error shown on the invoice page and on the dashboard. Marking the invoice paid or archiving it stops any retries.
+- **Daily limits.** In any 24 hours one account can send 20 reminder emails, and all accounts together 200. A scheduled reminder over the limit waits and goes when there is room (a "before due" one that waits past the due date is dropped); "Send reminder now" says it did not send. The numbers are `PER_ACCOUNT_DAILY` and `ALL_DAILY` in `app.py`.
 - "Send reminder now" works once per invoice per hour. It is also refused within an hour of any reminder going out for that invoice, so a double-click never sends twice.
 - If PayDay stops in the middle of sending (a crash or a restart), that reminder is never resent automatically. It shows on the dashboard as "may not have gone out", so you can check your Sent folder and resend by hand.
 - The run prints how many attempts failed. It exits with an error code when any did, so cron can alert you.
@@ -133,3 +134,7 @@ Everything is in one database, and a backup is one SQLite file. `python app.py b
 
   This copies as root and hands the file to the `payday` user, so the app can write to it. (`docker cp` would also work but can leave the file owned by root.) The Docker restore is untested; try it once on a spare volume before you need it.
 - The key that signs sign-in cookies sits next to the database as `payday.db.key`. Back it up too (`docker cp payday:/data/payday.db.key /somewhere/off/the/volume/`), or everyone is signed out after a restore. The key is created once, so a one-off copy is enough. Restore it the same way as the database: next to it as `payday.db.key`, owned by `payday` (and `chmod 600`).
+
+## Licence
+
+PayDay is open source under the [MIT licence](LICENSE).
